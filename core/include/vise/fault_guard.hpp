@@ -48,6 +48,13 @@ using GuardedFn = void (*)(void* user);
 // A null fn is a no-op and returns faulted=false.
 FaultReport invoke_guarded(GuardedFn fn, void* user) noexcept;
 
+// Swaps the current thread's fault-guard chain for `chain` and returns the one
+// it replaces. Fibers use it so that a fiber suspended inside invoke_guarded does
+// not leave its guard on the host thread: the Linux chain is thread-local, so
+// every switch has to trade it. Windows chains live on each stack, so this does
+// nothing there and returns nullptr.
+void* fault_guard_swap(void* chain) noexcept;
+
 // Returns a short, stable snake_case identifier for a Windows exception code
 // (for example "access_violation" or "int_divide_by_zero"), or
 // "unknown_exception" for unrecognized codes.

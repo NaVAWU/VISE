@@ -2,7 +2,7 @@
 
 The public interface is `sdk/include/vise.h`. `vise.hpp` is a header-only C++20 wrapper over the same types. Nothing in the wrapper crosses a DLL boundary as a C++ object: no STL containers, no exceptions, no vtables of our own.
 
-Current version: **1.3** (`VISE_ABI_MAJOR = 1`, `VISE_ABI_MINOR = 3`). ABI 1.3 is strictly append-only and remains backward compatible with compiled ABI 1.0, 1.1, and 1.2 plugins. The CMake SDK package version follows the project release. See the [offline release checklist](offline-release-checklist.md) for the package and export checks, and [Natives & Interface Invocation (ABI 1.1)](natives-abi-1.1.md) for the full native dispatch contract.
+Current version: **1.4** (`VISE_ABI_MAJOR = 1`, `VISE_ABI_MINOR = 4`). ABI 1.4 is strictly append-only and remains backward compatible with compiled ABI 1.0, 1.1, 1.2 and 1.3 plugins. The CMake SDK package version follows the project release. See the [offline release checklist](offline-release-checklist.md) for the package and export checks, and [Natives & Interface Invocation (ABI 1.1)](natives-abi-1.1.md) for the full native dispatch contract.
 
 ## Game UI bridge
 
@@ -67,6 +67,14 @@ ABI 1.3 appends a bidirectional host event bus directly after `target_image` on 
 - `emit_event(ctx, name, payload_json, flags)` — broadcasts a named event (`"*"` rejected) with an optional UTF-8 JSON payload (`0..VISE_EVENT_MAX_PAYLOAD_BYTES` bytes, empty for `nil`/no payload). Safe from any thread, init, or overlay UI: delivers synchronously when called on the active script tick thread without `VISE_EVENT_EMIT_DEFERRED` (capped at recursion depth 8), and otherwise queues into a bounded thread-safe queue drained on the next script tick. `VISE_EVENT_EMIT_EXCLUDE_SELF` skips subscriptions owned by the emitting plugin. `vise-luau` subscribes with `"*"` and bridges incoming JSON payloads directly to `vise.events.on(...)` listeners (and forwards `vise.events.emit(...)` back to native plugins).
 
 Arguments and return values cross `invoke_native` and `invoke_interface` through the fixed-capacity, allocation-free `vise_native_ctx_v1` struct (`size`, `arg_count` up to `VISE_NATIVE_MAX_ARGS = 16`, `return_count` up to `VISE_NATIVE_MAX_RETURNS = 4`, `flags = 0`, `args[16]`, `returns[4]`). Each 64-bit slot matches an 8-byte RAGE script stack cell (16-byte entity handles and 3D vectors span 2 consecutive slots). Plugins must check `query_capability("natives")` before calling native APIs and may call `invoke_native` / `invoke_interface` only on the active script thread (`VISE_ERR_UNAVAILABLE` during init, overlay UI dispatch, and shutdown). See [docs/natives-abi-1.1.md](natives-abi-1.1.md) for slot encoding rules and error codes.
+
+ABI 1.4 appends three fiber functions after `emit_event`, so a plugin can wait in the middle of a function instead of splitting it across ticks:
+
+- `spawn_fiber(ctx, fn, user, out_handle)` starts `fn(user)` on the script thread. It first runs after the tick callbacks of the dispatch in progress, or of the next dispatch when spawned outside one (in `vise_plugin_init`, say). A fiber spawned by another fiber starts on the next tick. It may call `invoke_native` and `wait`. The fiber ends when `fn` returns. Up to 16 fibers are live across all plugins (`VISE_ERR_OUT_OF_MEMORY` when none is free).
+- `cancel_fiber(ctx, handle)` ends a fiber the plugin started. Stopping a plugin cancels all of its fibers.
+- `wait(ctx, milliseconds)` suspends the calling fiber for at least that many milliseconds of elapsed time (0 to 60000; the clock is the tick delta, clamped to 1-250 ms per tick, so a long gap between ticks counts for at most 250 ms; 0 resumes on the next tick). It returns `VISE_ERR_UNAVAILABLE` outside a fiber of the calling plugin.
+
+`query_capability("fibers")` is `1` where the host can run fibers (Windows and Linux) and `0` elsewhere, where `spawn_fiber` returns `VISE_ERR_NOT_SUPPORTED`. A suspended fiber is destroyed without unwinding its C++ frames, so keep objects with destructors out of a fiber that may be cancelled. See [Waiting for the game](modding-guide.md#waiting-for-the-game-spawn_fiber-and-wait-abi-14).
 
 `ctx` is an opaque host pointer. Pass it back as the first argument of every function in the vtable. The C++ `vise::Host` wrapper (along with `vise::NativeCall`) does this for you. The host table and its context stay valid through plugin shutdown and until all registered callbacks have been cleared.
 

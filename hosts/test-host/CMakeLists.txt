@@ -11,7 +11,11 @@ if(BUILD_TESTING)
     target_link_libraries(vise_offline_core_tests PRIVATE vise::offline_core)
     vise_offline_warnings(vise_offline_core_tests)
 
-    foreach(scenario IN ITEMS registration dispatch lifecycle shutdown deferred_stop diagnostics ui_overlay natives_abi events_abi)
+    set(vise_core_scenarios registration dispatch lifecycle shutdown deferred_stop diagnostics ui_overlay natives_abi events_abi plugin_fibers)
+    if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        list(APPEND vise_core_scenarios plugin_fibers_stress)
+    endif()
+    foreach(scenario IN LISTS vise_core_scenarios)
         add_test(NAME vise.offline.core.${scenario}
                  COMMAND vise_offline_core_tests ${scenario})
         set_tests_properties(vise.offline.core.${scenario} PROPERTIES TIMEOUT 15)

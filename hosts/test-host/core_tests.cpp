@@ -5,6 +5,8 @@
 #include <bit>
 #include <cstdio>
 #include <cstring>
+#include <deque>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -1777,6 +1779,756 @@ bool abi_13_events()
 
 } // namespace
 
+#if defined(_WIN32) || defined(__linux__)
+constexpr bool fibers_supported = true;
+#else
+constexpr bool fibers_supported = false;
+#endif
+
+struct FiberTrace {
+    vise::Host api;
+    Core::Plugin* plugin = nullptr;
+    int step = 0;
+    int ticks = 0;
+    vise_status_t wait_status = VISE_ERR_INTERNAL;
+    vise_status_t bad_wait = VISE_ERR_INTERNAL;
+    vise_status_t native_status = VISE_ERR_INTERNAL;
+    int32_t native_sum = 0;
+    vise_handle_t own{};
+    vise_status_t self_cancel = VISE_ERR_INTERNAL;
+};
+
+void VISE_CALL fiber_count_tick(void* user, double)
+{
+    ++static_cast<FiberTrace*>(user)->ticks;
+}
+
+// Runs in three steps: now, after 100 ms, and on the tick after that.
+void VISE_CALL fiber_steps(void* user)
+{
+    auto& t = *static_cast<FiberTrace*>(user);
+    t.step = 1;
+    t.wait_status = t.api.wait(100);
+    t.step = 2;
+    t.bad_wait = t.api.wait(60001);
+    (void)t.api.wait(0);
+    t.step = 3;
+}
+
+void VISE_CALL fiber_native(void* user)
+{
+    auto& t = *static_cast<FiberTrace*>(user);
+    (void)t.api.wait(10);
+    vise::NativeCall call{};
+    call.push_i32(40);
+    call.push_i32(2);
+    t.native_status = t.api.invoke_native(native_hash_add_i32, call);
+    t.native_sum = call.return_i32();
+    t.step = 1;
+}
+
+void VISE_CALL fiber_forever(void* user)
+{
+    auto& t = *static_cast<FiberTrace*>(user);
+    for (;;) {
+        ++t.step;
+        (void)t.api.wait(0);
+    }
+}
+
+void VISE_CALL fiber_cancels_itself(void* user)
+{
+    auto& t = *static_cast<FiberTrace*>(user);
+    t.step = 1;
+    t.self_cancel = t.api.cancel_fiber(t.own);
+    (void)t.api.wait(0);
+    t.step = 2; // never reached
+}
+
+void VISE_CALL fiber_stops_plugin(void* user)
+{
+    auto& t = *static_cast<FiberTrace*>(user);
+    t.step = 1;
+    t.plugin->stop();
+    t.step = 2; // the stop only takes effect once the fiber yields or returns
+    t.wait_status = t.api.wait(0); // refused: the plugin is stopping
+    t.step = 3;
+}
+
+void VISE_CALL fiber_faults(void* user)
+{
+    auto& t = *static_cast<FiberTrace*>(user);
+    // Volatile, so the compiler cannot move the store past the faulting write.
+    static_cast<volatile int&>(t.step) = 1;
+    volatile int* null_pointer = nullptr;
+    *null_pointer = 1;
+    t.step = 2; // never reached
+}
+
+void VISE_CALL fiber_noop(void*) {}
+
+int fiber_shutdowns = 0;
+void VISE_CALL count_fiber_shutdown(const vise_host_api_v1*) { ++fiber_shutdowns; }
+
+void VISE_CALL fiber_wait_once(void* user)
+{
+    auto& t = *static_cast<FiberTrace*>(user);
+    t.step = 1;
+    (void)t.api.wait(0);
+    t.step = 2;
+}
+
+// Spawns a fiber from a tick callback, once.
+void VISE_CALL tick_spawns_fiber(void* user, double)
+{
+    auto& t = *static_cast<FiberTrace*>(user);
+    if (t.own.id != 0)
+        return;
+    t.native_status = t.api.spawn_fiber(fiber_wait_once, &t, &t.own);
+}
+
+void VISE_CALL fiber_waits_then_faults(void* user)
+{
+    auto& t = *static_cast<FiberTrace*>(user);
+    t.step = 1;
+    (void)t.api.wait(0);
+    static_cast<volatile int&>(t.step) = 2;
+    volatile int* null_pointer = nullptr;
+    *null_pointer = 1;
+}
+
+void VISE_CALL fiber_stops_then_faults(void* user)
+{
+    auto& t = *static_cast<FiberTrace*>(user);
+    t.step = 1;
+    t.plugin->stop();
+    volatile int* null_pointer = nullptr;
+    *null_pointer = 1;
+}
+
+// Calls wait from another thread while this fiber is running, then waits properly.
+void VISE_CALL fiber_waits_from_worker(void* user)
+{
+    auto& t = *static_cast<FiberTrace*>(user);
+    std::thread worker([&t] { t.bad_wait = t.api.wait(0); });
+    worker.join();
+    t.step = 1;
+    t.wait_status = t.api.wait(0);
+    t.step = 2;
+}
+
+int fiber_event_hits = 0;
+void VISE_CALL fiber_event_cb(void*, vise_str_view_t, vise_str_view_t) { ++fiber_event_hits; }
+
+// Emits an event from inside a fiber, waits, then emits again.
+void VISE_CALL fiber_emits_events(void* user)
+{
+    auto& t = *static_cast<FiberTrace*>(user);
+    t.native_status = t.api.emit_event("fiber.event", "{}");
+    t.step = 1;
+    t.wait_status = t.api.wait(0);
+    (void)t.api.emit_event("fiber.event", "{}");
+    t.step = 2;
+}
+
+void VISE_CALL fiber_stops_and_returns(void* user)
+{
+    auto& t = *static_cast<FiberTrace*>(user);
+    t.step = 1;
+    t.plugin->stop();
+}
+
+void VISE_CALL fiber_waits_then_stops(void* user)
+{
+    auto& t = *static_cast<FiberTrace*>(user);
+    t.step = 1;
+    (void)t.api.wait(0);
+    t.step = 2;
+    t.plugin->stop();
+}
+
+// Spawns a child when it runs, to see whether finished fibers have freed their records.
+void VISE_CALL fiber_spawns_child(void* user)
+{
+    auto& t = *static_cast<FiberTrace*>(user);
+    vise_handle_t child{};
+    t.native_status = t.api.spawn_fiber(fiber_noop, nullptr, &child);
+    t.step = 1;
+}
+
+vise_status_t VISE_CALL init_fiber_trace(const vise_host_api_v1* host, vise_plugin_info_v1* info)
+{
+    first_api = host;
+    return vise::fill_info(info, "fibers", "1", "test");
+}
+
+// Randomised fibers across several plugins: waits, self-stops, faults and children.
+constexpr int fuzz_plugins = 3;
+const vise_host_api_v1* fuzz_apis[fuzz_plugins] = {};
+int fuzz_next = 0;
+int fuzz_shutdown_calls[fuzz_plugins] = {};
+
+vise_status_t VISE_CALL init_fuzz(const vise_host_api_v1* host, vise_plugin_info_v1* info)
+{
+    fuzz_apis[fuzz_next] = host;
+    return vise::fill_info(info, "fuzz", "1", "test");
+}
+
+void VISE_CALL fuzz_shutdown(const vise_host_api_v1* host)
+{
+    for (int i = 0; i < fuzz_plugins; ++i) {
+        if (fuzz_apis[i] == host)
+            ++fuzz_shutdown_calls[i];
+    }
+}
+
+struct FuzzFiber {
+    int plugin_index = 0;
+    Core::Plugin* plugin = nullptr;
+    uint32_t seed = 0;
+    int ops = 0;
+};
+std::deque<FuzzFiber> fuzz_pool;
+std::vector<Core::Plugin*> fuzz_owners;
+
+void VISE_CALL fuzz_fiber(void* user);
+
+void fuzz_spawn(int plugin_index, uint32_t seed, int ops)
+{
+    fuzz_pool.push_back({plugin_index, fuzz_owners[static_cast<size_t>(plugin_index)], seed, ops});
+    vise_handle_t handle{};
+    const vise::Host api(fuzz_apis[plugin_index]);
+    (void)api.spawn_fiber(fuzz_fiber, &fuzz_pool.back(), &handle);
+}
+
+void VISE_CALL fuzz_fiber(void* user)
+{
+    const auto f = *static_cast<FuzzFiber*>(user);
+    const vise::Host api(fuzz_apis[f.plugin_index]);
+    uint32_t s = f.seed;
+    for (int i = 0; i < f.ops; ++i) {
+        s = s * 1664525u + 1013904223u;
+        switch ((s >> 16) % 9u) {
+        case 0: case 1: case 2:
+            (void)api.wait(0);
+            break;
+        case 3:
+            (void)api.wait((s >> 8) % 40u);
+            break;
+        case 4:
+            if (((s >> 12) % 4u) == 0u)
+                f.plugin->stop();
+            break;
+        case 5:
+            if (((s >> 12) % 7u) == 0u) {
+                volatile int* null_pointer = nullptr;
+                *null_pointer = 1;
+            }
+            break;
+        case 6:
+            fuzz_spawn(f.plugin_index, s ^ 0x9e3779b9u, 4);
+            break;
+        case 7:
+            return;
+        default:
+            // Keeps waiting for as long as the host allows it.
+            while (api.wait(0) == VISE_OK) {
+            }
+            break;
+        }
+    }
+}
+
+#define FUZZ_CHECK(...) do { \
+    if (!(__VA_ARGS__)) { \
+        std::fprintf(stderr, "stress round %u: %s:%d: %s\n", round, __func__, __LINE__, #__VA_ARGS__); \
+        return false; \
+    } \
+} while (false)
+
+bool plugin_fibers_stress()
+{
+    for (uint32_t round = 1; round <= 300; ++round) {
+        Core core;
+        std::vector<std::unique_ptr<Core::Plugin>> plugins;
+        fuzz_pool.clear();
+        fuzz_owners.clear();
+        for (int i = 0; i < fuzz_plugins; ++i) {
+            fuzz_apis[i] = nullptr;
+            fuzz_shutdown_calls[i] = 0;
+            plugins.push_back(std::make_unique<Core::Plugin>(core));
+            fuzz_owners.push_back(plugins.back().get());
+            fuzz_next = i;
+            FUZZ_CHECK(plugins.back()->start(init_fuzz, fuzz_shutdown) == VISE_OK);
+        }
+        uint32_t s = round * 2654435761u;
+        for (int i = 0; i < fuzz_plugins; ++i) {
+            s = s * 1664525u + 1013904223u;
+            const int count = 1 + static_cast<int>((s >> 20) % 4u);
+            for (int k = 0; k < count; ++k) {
+                s = s * 1664525u + 1013904223u;
+                fuzz_spawn(i, s, 3 + static_cast<int>((s >> 24) % 10u));
+            }
+        }
+        for (int step = 0; step < 40; ++step) {
+            s = s * 1664525u + 1013904223u;
+            FUZZ_CHECK(core.dispatch(((s >> 20) % 3u) == 0u ? 0.02 : 0.0) == VISE_OK);
+            FUZZ_CHECK(vise::core::fault_guard_swap(nullptr) == nullptr);
+            if (step == 20) {
+                // A plugin stopped from outside while its fibers sleep.
+                plugins[static_cast<size_t>(round % fuzz_plugins)]->stop();
+            }
+        }
+        for (auto& p : plugins)
+            p->stop();
+        FUZZ_CHECK(core.dispatch(0.0) == VISE_OK);
+        for (int i = 0; i < fuzz_plugins; ++i) {
+            const auto& p = *plugins[static_cast<size_t>(i)];
+            FUZZ_CHECK(p.info() == nullptr);
+            FUZZ_CHECK(fuzz_shutdown_calls[i] == (p.faulted() ? 0 : 1));
+        }
+        // No fiber record is left behind: a fresh plugin can start all 16.
+        Core::Plugin fresh(core);
+        fuzz_next = 0;
+        FUZZ_CHECK(fresh.start(init_fuzz) == VISE_OK);
+        const vise::Host api(fuzz_apis[0]);
+        for (int i = 0; i < 16; ++i) {
+            vise_handle_t handle{};
+            FUZZ_CHECK(api.spawn_fiber(fiber_noop, nullptr, &handle) == VISE_OK);
+        }
+        FUZZ_CHECK(core.dispatch(0.0) == VISE_OK);
+    }
+    return true;
+}
+#undef FUZZ_CHECK
+
+bool plugin_fibers()
+{
+    // The capability and every call report that the platform has no fibers.
+    if (!fibers_supported) {
+        Core core;
+        Core::Plugin plugin(core);
+        CHECK(plugin.start(init_first) == VISE_OK);
+        const vise::Host api(first_api);
+        CHECK(!api.has_fibers());
+        vise_handle_t handle{};
+        CHECK(api.spawn_fiber(fiber_noop, nullptr, &handle) == VISE_ERR_NOT_SUPPORTED);
+        CHECK(handle.id == 0 && handle.generation == 0);
+        CHECK(api.wait(1) == VISE_ERR_UNAVAILABLE);
+        return true;
+    }
+
+    // Steps, waiting and a native call from inside a fiber.
+    {
+        vise::core::NativeRegistry registry;
+        CHECK(registry.register_native(native_hash_add_i32, handler_add_i32, nullptr,
+                                       "TEST::ADD_I32") == VISE_OK);
+        Core core;
+        core.set_native_registry(&registry);
+        Core::Plugin plugin(core);
+        CHECK(plugin.start(init_first) == VISE_OK);
+        FiberTrace trace{vise::Host(first_api)};
+        const auto& api = trace.api;
+        CHECK(api.has_fibers());
+
+        // Invalid use is refused, and a fiber only exists once spawned.
+        vise_handle_t handle{1, 1};
+        CHECK(api.spawn_fiber(nullptr, &trace, &handle) == VISE_ERR_INVALID_ARG);
+        CHECK(api.spawn_fiber(fiber_steps, &trace, nullptr) == VISE_ERR_INVALID_ARG);
+        CHECK(api.wait(1) == VISE_ERR_UNAVAILABLE); // not inside a fiber
+        CHECK(api.cancel_fiber({}) == VISE_ERR_NOT_FOUND);
+
+        vise_handle_t tick_handle{};
+        CHECK(api.register_tick(fiber_count_tick, &trace, &tick_handle) == VISE_OK);
+        CHECK(api.spawn_fiber(fiber_steps, &trace, &handle) == VISE_OK);
+        CHECK(handle.id != 0);
+        CHECK(trace.step == 0); // nothing runs until the next dispatch
+
+        CHECK(core.dispatch(0.0) == VISE_OK);
+        CHECK(trace.step == 1 && trace.ticks == 1);
+        CHECK(core.dispatch(0.05) == VISE_OK);
+        CHECK(trace.step == 1);
+        CHECK(core.dispatch(0.05) == VISE_OK); // 100 ms have passed
+        CHECK(trace.step == 2);
+        CHECK(trace.wait_status == VISE_OK && trace.bad_wait == VISE_ERR_INVALID_ARG);
+        CHECK(core.dispatch(0.0) == VISE_OK); // wait(0) resumes on the next tick
+        CHECK(trace.step == 3 && trace.ticks == 4);
+        CHECK(api.cancel_fiber(handle) == VISE_ERR_NOT_FOUND); // it has returned
+
+        // The native call works inside a fiber, after a wait.
+        CHECK(api.spawn_fiber(fiber_native, &trace, &handle) == VISE_OK);
+        CHECK(core.dispatch(0.0) == VISE_OK);
+        CHECK(trace.native_status == VISE_ERR_INTERNAL);
+        CHECK(core.dispatch(0.02) == VISE_OK);
+        CHECK(trace.native_status == VISE_OK && trace.native_sum == 42 && trace.step == 1);
+    }
+
+    // Cancelling, and what stopping a plugin does to its fibers.
+    {
+        Core core;
+        Core::Plugin owner(core);
+        Core::Plugin other(core);
+        CHECK(owner.start(init_first) == VISE_OK);
+        CHECK(other.start(init_second) == VISE_OK);
+        const vise::Host api(first_api);
+        const vise::Host other_api(second_api);
+
+        FiberTrace a{api};
+        FiberTrace b{api};
+        vise_handle_t ha{};
+        vise_handle_t hb{};
+        CHECK(api.spawn_fiber(fiber_forever, &a, &ha) == VISE_OK);
+        CHECK(api.spawn_fiber(fiber_forever, &b, &hb) == VISE_OK);
+        CHECK(core.dispatch(0.0) == VISE_OK && a.step == 1 && b.step == 1);
+
+        CHECK(other_api.cancel_fiber(ha) == VISE_ERR_NOT_FOUND); // not its fiber
+        CHECK(api.cancel_fiber(ha) == VISE_OK);
+        CHECK(api.cancel_fiber(ha) == VISE_ERR_NOT_FOUND);
+        CHECK(core.dispatch(0.0) == VISE_OK && a.step == 1 && b.step == 2);
+
+        owner.stop();
+        CHECK(core.dispatch(0.0) == VISE_OK && a.step == 1 && b.step == 2);
+        CHECK(api.cancel_fiber(hb) == VISE_ERR_NOT_FOUND);
+    }
+
+    // A fiber that cancels itself ends at its next wait.
+    {
+        Core core;
+        Core::Plugin plugin(core);
+        CHECK(plugin.start(init_first) == VISE_OK);
+        FiberTrace trace{vise::Host(first_api)};
+        CHECK(trace.api.spawn_fiber(fiber_cancels_itself, &trace, &trace.own) == VISE_OK);
+        CHECK(core.dispatch(0.0) == VISE_OK);
+        CHECK(trace.step == 1 && trace.self_cancel == VISE_OK);
+        CHECK(core.dispatch(0.0) == VISE_OK && trace.step == 1);
+        // Its slot is free again.
+        std::array<vise_handle_t, 16> handles{};
+        for (auto& handle : handles)
+            CHECK(trace.api.spawn_fiber(fiber_noop, nullptr, &handle) == VISE_OK);
+    }
+
+    // At most 16 fibers at once, and a finished fiber makes room.
+    {
+        Core core;
+        Core::Plugin plugin(core);
+        CHECK(plugin.start(init_first) == VISE_OK);
+        const vise::Host api(first_api);
+        std::array<vise_handle_t, 16> handles{};
+        for (auto& handle : handles)
+            CHECK(api.spawn_fiber(fiber_noop, nullptr, &handle) == VISE_OK);
+        vise_handle_t extra{1, 1};
+        CHECK(api.spawn_fiber(fiber_noop, nullptr, &extra) == VISE_ERR_OUT_OF_MEMORY);
+        CHECK(extra.id == 0 && extra.generation == 0);
+        CHECK(core.dispatch(0.0) == VISE_OK);
+        CHECK(api.spawn_fiber(fiber_noop, nullptr, &extra) == VISE_OK);
+    }
+
+    // A stop requested from inside a fiber finishes once the fiber returns.
+    {
+        Core core;
+        Core::Plugin plugin(core);
+        CHECK(plugin.start(init_first) == VISE_OK);
+        FiberTrace trace{vise::Host(first_api)};
+        trace.plugin = &plugin;
+        vise_handle_t handle{};
+        CHECK(trace.api.spawn_fiber(fiber_stops_plugin, &trace, &handle) == VISE_OK);
+        CHECK(plugin.info() != nullptr);
+        CHECK(core.dispatch(0.0) == VISE_OK);
+        CHECK(trace.step == 3 && trace.wait_status == VISE_ERR_UNAVAILABLE);
+        CHECK(plugin.info() == nullptr);
+        CHECK(core.dispatch(0.0) == VISE_OK && trace.step == 3);
+    }
+
+    // A fault inside a fiber stops that plugin and leaves the others running.
+    {
+        Core core;
+        Core::Plugin bad(core);
+        Core::Plugin good(core);
+        CHECK(bad.start(init_first) == VISE_OK);
+        CHECK(good.start(init_second) == VISE_OK);
+        FiberTrace bad_trace{vise::Host(first_api)};
+        FiberTrace good_trace{vise::Host(second_api)};
+        vise_handle_t handle{};
+        CHECK(bad_trace.api.spawn_fiber(fiber_faults, &bad_trace, &handle) == VISE_OK);
+        CHECK(good_trace.api.spawn_fiber(fiber_forever, &good_trace, &handle) == VISE_OK);
+        CHECK(core.dispatch(0.0) == VISE_OK);
+        CHECK(bad_trace.step == 1);
+        CHECK(bad.faulted() && bad.info() == nullptr);
+        CHECK(good.info() != nullptr && !good.faulted());
+        CHECK(core.dispatch(0.0) == VISE_OK && good_trace.step == 2);
+    }
+
+    // Fibers that suspend and return in turn keep their own fault guards apart, and a
+    // fault after a resume is still caught and charged to the right plugin.
+    {
+        Core core;
+        Core::Plugin bad(core);
+        Core::Plugin good(core);
+        CHECK(bad.start(init_first) == VISE_OK);
+        CHECK(good.start(init_second) == VISE_OK);
+        FiberTrace bad_trace{vise::Host(first_api)};
+        FiberTrace good_trace{vise::Host(second_api)};
+        FiberTrace other_trace{vise::Host(second_api)};
+        vise_handle_t handle{};
+        CHECK(bad_trace.api.spawn_fiber(fiber_waits_then_faults, &bad_trace, &handle) == VISE_OK);
+        CHECK(good_trace.api.spawn_fiber(fiber_wait_once, &good_trace, &handle) == VISE_OK);
+        CHECK(other_trace.api.spawn_fiber(fiber_wait_once, &other_trace, &handle) == VISE_OK);
+        CHECK(core.dispatch(0.0) == VISE_OK);
+        CHECK(bad_trace.step == 1 && good_trace.step == 1 && other_trace.step == 1);
+        CHECK(core.dispatch(0.0) == VISE_OK);
+        CHECK(bad_trace.step == 2 && bad.faulted() && bad.info() == nullptr);
+        CHECK(good_trace.step == 2 && other_trace.step == 2);
+        CHECK(good.info() != nullptr && !good.faulted());
+    }
+
+    // When a fiber stops its plugin, the plugin's other fibers do not run on.
+    {
+        // A sibling that has not started yet never starts.
+        Core core;
+        Core::Plugin plugin(core);
+        fiber_shutdowns = 0;
+        CHECK(plugin.start(init_first, count_fiber_shutdown) == VISE_OK);
+        FiberTrace stopper{vise::Host(first_api)};
+        FiberTrace sibling{vise::Host(first_api)};
+        stopper.plugin = &plugin;
+        vise_handle_t handle{};
+        CHECK(stopper.api.spawn_fiber(fiber_stops_and_returns, &stopper, &handle) == VISE_OK);
+        CHECK(sibling.api.spawn_fiber(fiber_forever, &sibling, &handle) == VISE_OK);
+        CHECK(core.dispatch(0.0) == VISE_OK);
+        CHECK(stopper.step == 1 && sibling.step == 0);
+        CHECK(plugin.info() == nullptr && fiber_shutdowns == 1);
+        CHECK(vise::core::fault_guard_swap(nullptr) == nullptr); // no fiber guards left behind
+    }
+    {
+        // A sibling that is waiting is ended when it wakes, instead of looping on the refusal.
+        Core core;
+        Core::Plugin plugin(core);
+        fiber_shutdowns = 0;
+        CHECK(plugin.start(init_first, count_fiber_shutdown) == VISE_OK);
+        FiberTrace stopper{vise::Host(first_api)};
+        FiberTrace sibling{vise::Host(first_api)};
+        stopper.plugin = &plugin;
+        vise_handle_t handle{};
+        CHECK(stopper.api.spawn_fiber(fiber_waits_then_stops, &stopper, &handle) == VISE_OK);
+        CHECK(sibling.api.spawn_fiber(fiber_forever, &sibling, &handle) == VISE_OK);
+        CHECK(core.dispatch(0.0) == VISE_OK);
+        CHECK(stopper.step == 1 && sibling.step == 1);
+        CHECK(core.dispatch(0.0) == VISE_OK);
+        CHECK(stopper.step == 2 && sibling.step == 1);
+        // The stop really finished: the shutdown export ran, once, and no fiber
+        // state or guard chain was left behind by the sibling that ended itself.
+        CHECK(plugin.info() == nullptr && fiber_shutdowns == 1);
+        CHECK(vise::core::fault_guard_swap(nullptr) == nullptr);
+    }
+
+    // A stop asked for by a fiber still finishes when another plugin's fiber spawns in the same tick.
+    {
+        Core core;
+        Core::Plugin stopping(core);
+        Core::Plugin other(core);
+        fiber_shutdowns = 0;
+        CHECK(stopping.start(init_first, count_fiber_shutdown) == VISE_OK);
+        CHECK(other.start(init_second) == VISE_OK);
+        FiberTrace stopper{vise::Host(first_api)};
+        FiberTrace spawner{vise::Host(second_api)};
+        stopper.plugin = &stopping;
+        vise_handle_t handle{};
+        CHECK(stopper.api.spawn_fiber(fiber_stops_and_returns, &stopper, &handle) == VISE_OK);
+        CHECK(spawner.api.spawn_fiber(fiber_spawns_child, &spawner, &handle) == VISE_OK);
+        CHECK(core.dispatch(0.0) == VISE_OK);
+        CHECK(stopper.step == 1 && spawner.step == 1 && spawner.native_status == VISE_OK);
+        CHECK(stopping.info() == nullptr && fiber_shutdowns == 1);
+        CHECK(other.info() != nullptr);
+    }
+
+    // A fiber spawned from a tick callback runs in that dispatch; one spawned outside waits for the next.
+    {
+        Core core;
+        Core::Plugin plugin(core);
+        CHECK(plugin.start(init_first) == VISE_OK);
+        FiberTrace trace{vise::Host(first_api)};
+        vise_handle_t tick{};
+        CHECK(trace.api.register_tick(tick_spawns_fiber, &trace, &tick) == VISE_OK);
+        CHECK(core.dispatch(0.0) == VISE_OK);
+        CHECK(trace.native_status == VISE_OK && trace.step == 1);
+        CHECK(core.dispatch(0.0) == VISE_OK && trace.step == 2);
+    }
+
+    // A fiber handle is never equal to a tick handle, and the two do not stand in for each other.
+    {
+        Core core;
+        Core::Plugin plugin(core);
+        CHECK(plugin.start(init_first) == VISE_OK);
+        FiberTrace trace{vise::Host(first_api)};
+        vise_handle_t tick{};
+        CHECK(trace.api.register_tick(fiber_count_tick, &trace, &tick) == VISE_OK);
+        vise_handle_t fiber{};
+        CHECK(trace.api.spawn_fiber(fiber_forever, &trace, &fiber) == VISE_OK);
+        CHECK(tick.id != fiber.id);
+        CHECK(trace.api.cancel_fiber(tick) == VISE_ERR_NOT_FOUND);
+        CHECK(core.dispatch(0.0) == VISE_OK && trace.step == 1 && trace.ticks == 1);
+        CHECK(core.dispatch(0.0) == VISE_OK && trace.step == 2);
+        CHECK(trace.api.cancel_fiber(fiber) == VISE_OK);
+        CHECK(core.dispatch(0.0) == VISE_OK && trace.step == 2 && trace.ticks == 3);
+    }
+
+    // A time sample the scheduler rejects leaves suspended fibers waiting.
+    {
+        Core core;
+        Core::Plugin plugin(core);
+        CHECK(plugin.start(init_first) == VISE_OK);
+        FiberTrace trace{vise::Host(first_api)};
+        vise_handle_t handle{};
+        CHECK(trace.api.spawn_fiber(fiber_wait_once, &trace, &handle) == VISE_OK);
+        CHECK(core.dispatch(0.0) == VISE_OK && trace.step == 1);
+        CHECK(core.dispatch(-1.0) == VISE_OK && trace.step == 1);
+        CHECK(core.dispatch(0.0) == VISE_OK && trace.step == 2);
+    }
+
+    // A fiber that cancelled itself and yielded has freed its record for a later fiber's child.
+    {
+        Core core;
+        Core::Plugin plugin(core);
+        CHECK(plugin.start(init_first) == VISE_OK);
+        FiberTrace canceller{vise::Host(first_api)};
+        FiberTrace spawner{vise::Host(first_api)};
+        CHECK(canceller.api.spawn_fiber(fiber_cancels_itself, &canceller, &canceller.own) == VISE_OK);
+        CHECK(spawner.api.spawn_fiber(fiber_spawns_child, &spawner, &spawner.own) == VISE_OK);
+        for (int i = 0; i < 14; ++i) {
+            vise_handle_t handle{};
+            CHECK(spawner.api.spawn_fiber(fiber_noop, nullptr, &handle) == VISE_OK);
+        }
+        CHECK(core.dispatch(0.0) == VISE_OK);
+        CHECK(canceller.step == 1 && spawner.step == 1 && spawner.native_status == VISE_OK);
+    }
+
+    // A fault is recorded even when an earlier fiber of the same plugin sits ahead of the stop.
+    {
+        Core core;
+        Core::Plugin plugin(core);
+        fiber_shutdowns = 0;
+        CHECK(plugin.start(init_first, count_fiber_shutdown) == VISE_OK);
+        FiberTrace waiter{vise::Host(first_api)};
+        FiberTrace faulter{vise::Host(first_api)};
+        faulter.plugin = &plugin;
+        vise_handle_t handle{};
+        CHECK(waiter.api.spawn_fiber(fiber_forever, &waiter, &handle) == VISE_OK);
+        CHECK(faulter.api.spawn_fiber(fiber_stops_then_faults, &faulter, &handle) == VISE_OK);
+        CHECK(core.dispatch(0.0) == VISE_OK);
+        CHECK(plugin.info() == nullptr && plugin.faulted());
+        CHECK(vise::core::fault_guard_swap(nullptr) == nullptr);
+    }
+
+    // wait from another thread is refused without touching the running fiber's state.
+    {
+        Core core;
+        Core::Plugin plugin(core);
+        CHECK(plugin.start(init_first) == VISE_OK);
+        FiberTrace trace{vise::Host(first_api)};
+        vise_handle_t handle{};
+        CHECK(trace.api.spawn_fiber(fiber_waits_from_worker, &trace, &handle) == VISE_OK);
+        CHECK(core.dispatch(0.0) == VISE_OK);
+        CHECK(trace.bad_wait == VISE_ERR_UNAVAILABLE && trace.step == 1);
+        CHECK(core.dispatch(0.0) == VISE_OK && trace.step == 2 && trace.wait_status == VISE_OK);
+    }
+
+    // A fiber spawned from a tick callback on a new thread runs, after the last one has gone.
+    {
+        Core core;
+        Core::Plugin plugin(core);
+        CHECK(plugin.start(init_first) == VISE_OK);
+        FiberTrace first{vise::Host(first_api)};
+        vise_handle_t handle{};
+        CHECK(first.api.spawn_fiber(fiber_noop, nullptr, &handle) == VISE_OK);
+        CHECK(core.dispatch(0.0) == VISE_OK);
+        FiberTrace second{vise::Host(first_api)};
+        vise_handle_t tick{};
+        CHECK(second.api.register_tick(tick_spawns_fiber, &second, &tick) == VISE_OK);
+        std::thread other([&core] { (void)core.dispatch(0.0); });
+        other.join();
+        CHECK(second.native_status == VISE_OK && second.step == 1);
+    }
+
+    // The same holds when the last fiber was cancelled, or went with its plugin's stop.
+    for (int path = 0; path < 2; ++path) {
+        Core core;
+        Core::Plugin plugin(core);
+        CHECK(plugin.start(init_first) == VISE_OK);
+        FiberTrace sleeper{vise::Host(first_api)};
+        vise_handle_t handle{};
+        CHECK(sleeper.api.spawn_fiber(fiber_forever, &sleeper, &handle) == VISE_OK);
+        CHECK(core.dispatch(0.0) == VISE_OK && sleeper.step == 1);
+        FiberTrace second{vise::Host(first_api)};
+        Core::Plugin other(core);
+        CHECK(other.start(init_second) == VISE_OK);
+        second.api = vise::Host(second_api);
+        vise_handle_t tick{};
+        CHECK(second.api.register_tick(tick_spawns_fiber, &second, &tick) == VISE_OK);
+        if (path == 0)
+            CHECK(sleeper.api.cancel_fiber(handle) == VISE_OK);
+        else
+            plugin.stop();
+        std::thread worker([&core] { (void)core.dispatch(0.0); });
+        worker.join();
+        CHECK(second.native_status == VISE_OK && second.step == 1);
+    }
+
+    // A fiber can emit a host event: it is delivered at once, before and after a wait.
+    {
+        Core core;
+        Core::Plugin plugin(core);
+        CHECK(plugin.start(init_first) == VISE_OK);
+        FiberTrace trace{vise::Host(first_api)};
+        vise_handle_t sub{};
+        fiber_event_hits = 0;
+        CHECK(trace.api.subscribe_event("fiber.event", fiber_event_cb, nullptr, &sub) == VISE_OK);
+        vise_handle_t handle{};
+        CHECK(trace.api.spawn_fiber(fiber_emits_events, &trace, &handle) == VISE_OK);
+        CHECK(core.dispatch(0.0) == VISE_OK);
+        CHECK(trace.native_status == VISE_OK && trace.step == 1 && fiber_event_hits == 1);
+        CHECK(core.dispatch(0.0) == VISE_OK);
+        CHECK(trace.step == 2 && trace.wait_status == VISE_OK && fiber_event_hits == 2);
+    }
+
+    // A fiber that finished has freed its record, so the last of 16 can spawn a child.
+    {
+        Core core;
+        Core::Plugin plugin(core);
+        CHECK(plugin.start(init_first) == VISE_OK);
+        FiberTrace spawner{vise::Host(first_api)};
+        vise_handle_t handle{};
+        for (int i = 0; i < 15; ++i)
+            CHECK(spawner.api.spawn_fiber(fiber_noop, nullptr, &handle) == VISE_OK);
+        CHECK(spawner.api.spawn_fiber(fiber_spawns_child, &spawner, &handle) == VISE_OK);
+        CHECK(core.dispatch(0.0) == VISE_OK);
+        CHECK(spawner.step == 1 && spawner.native_status == VISE_OK);
+    }
+
+    // Windows fibers carry on from another thread; Linux fibers are cancelled instead.
+    {
+        Core core;
+        Core::Plugin plugin(core);
+        CHECK(plugin.start(init_first) == VISE_OK);
+        FiberTrace trace{vise::Host(first_api)};
+        vise_handle_t handle{};
+        CHECK(trace.api.spawn_fiber(fiber_forever, &trace, &handle) == VISE_OK);
+        CHECK(core.dispatch(0.0) == VISE_OK && trace.step == 1);
+        vise_status_t other_thread = VISE_ERR_INTERNAL;
+        std::thread([&] { other_thread = core.dispatch(0.0); }).join();
+#if defined(_WIN32)
+        CHECK(other_thread == VISE_OK && trace.step == 2);
+        CHECK(core.dispatch(0.0) == VISE_OK && trace.step == 3);
+        CHECK(trace.api.cancel_fiber(handle) == VISE_OK);
+#else
+        CHECK(other_thread == VISE_OK && trace.step == 1);
+        CHECK(core.dispatch(0.0) == VISE_OK && trace.step == 1);
+        CHECK(trace.api.cancel_fiber(handle) == VISE_ERR_NOT_FOUND);
+#endif
+    }
+
+    return true;
+}
+
 int main(int argc, char** argv)
 {
     const std::string_view scenario = argc == 2 ? argv[1] : "";
@@ -1784,6 +2536,8 @@ int main(int argc, char** argv)
         return registration() ? 0 : 1;
     if (scenario == "dispatch")
         return (dispatch() && natives_abi()) ? 0 : 1;
+    if (scenario == "plugin_fibers_stress")
+        return plugin_fibers_stress() ? 0 : 1;
     if (scenario == "lifecycle")
         return lifecycle() ? 0 : 1;
 
@@ -1804,10 +2558,14 @@ int main(int argc, char** argv)
 
     if (scenario == "events_abi")
         return abi_13_events() ? 0 : 1;
+    if (scenario == "plugin_fibers")
+        return plugin_fibers() ? 0 : 1;
+    if (scenario == "plugin_fibers_stress")
+        return plugin_fibers_stress() ? 0 : 1;
 
     std::fputs(
         "Expected registration, dispatch, lifecycle, shutdown, deferred_stop, diagnostics, "
-        "ui_overlay, natives_abi, or events_abi\n",
+        "ui_overlay, natives_abi, events_abi, plugin_fibers, or plugin_fibers_stress\n",
         stderr);
     return 2;
 }

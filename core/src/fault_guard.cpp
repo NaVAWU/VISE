@@ -539,6 +539,18 @@ const char* access_type_verb(std::uint32_t access_type) noexcept
 
 } // namespace
 
+void* fault_guard_swap(void* chain) noexcept
+{
+#if defined(__linux__) && !(defined(_WIN32) && defined(_MSC_VER))
+    auto* const previous = tl_signal_guard;
+    tl_signal_guard = static_cast<SignalGuardFrame*>(chain);
+    return previous;
+#else
+    (void)chain;
+    return nullptr;
+#endif
+}
+
 FaultReport invoke_guarded(GuardedFn fn, void* user) noexcept
 {
     FaultReport report{};

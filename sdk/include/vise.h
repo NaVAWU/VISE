@@ -17,7 +17,7 @@ extern "C" {
 #endif
 
 #define VISE_ABI_MAJOR 1
-#define VISE_ABI_MINOR 3
+#define VISE_ABI_MINOR 4
 
 #if defined(_WIN32)
 #  define VISE_CALL __cdecl
@@ -98,6 +98,10 @@ typedef void (VISE_CALL *vise_event_fn)(
     void *user,
     vise_str_view_t name,
     vise_str_view_t payload_json);
+
+/* Entry point of a fiber (ABI 1.4). Runs on the script thread, and may call
+ * vise_host_api_v1::wait to suspend itself. The fiber ends when it returns. */
+typedef void (VISE_CALL *vise_fiber_fn)(void *user);
 
 /* Fixed-capacity, allocation-free call context for ABI 1.1 native and
  * typed interface calls. Each 64-bit slot matches an 8-byte RAGE script
@@ -232,6 +236,40 @@ typedef struct vise_host_api_v1 {
         vise_str_view_t name,
         vise_str_view_t payload_json,
         uint32_t flags);
+
+    /* --- Appended in ABI 1.4 --- */
+
+    /* Start a fiber that runs fn(user) on the script thread. It first runs
+     * after the tick callbacks of the dispatch in progress, or of the next
+     * dispatch when spawned outside one (in vise_plugin_init, say). A fiber
+     * spawned by another fiber starts on the next tick. It may call
+     * invoke_native and wait. Up to 16 fibers can be live across all plugins. Returns
+     * VISE_ERR_OUT_OF_MEMORY when none is free and VISE_ERR_NOT_SUPPORTED when
+     * the host has no fibers (query_capability("fibers") is 0). A plugin's
+     * fibers are cancelled when it is stopped. */
+    vise_status_t (VISE_CALL *spawn_fiber)(
+        void *ctx,
+        vise_fiber_fn fn,
+        void *user,
+        vise_handle_t *out_handle);
+
+    /* Cancel a fiber this plugin started. A suspended fiber is destroyed
+     * without unwinding its C++ frames, so keep objects with destructors out
+     * of a fiber that may be cancelled. Cancelling the running fiber ends it
+     * once it waits or returns. */
+    vise_status_t (VISE_CALL *cancel_fiber)(
+        void *ctx,
+        vise_handle_t handle);
+
+    /* Suspend the calling fiber for at least `milliseconds` (0 to 60000) of
+     * elapsed time, counted with the same delta the tick callbacks get: the
+     * time between script ticks, clamped to 1-250 ms per tick, so a long gap
+     * between ticks advances a wait by at most 250 ms. 0 resumes on the next
+     * tick. Valid only inside a fiber of this plugin: VISE_ERR_UNAVAILABLE
+     * anywhere else, VISE_ERR_INVALID_ARG for a value out of range. */
+    vise_status_t (VISE_CALL *wait)(
+        void *ctx,
+        uint32_t milliseconds);
 } vise_host_api_v1;
 
 typedef struct vise_plugin_info_v1 {
